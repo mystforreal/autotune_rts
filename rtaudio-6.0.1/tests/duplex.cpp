@@ -13,6 +13,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <math.h>
+#include <cmath>
+#define PI M_PI
 
 /*
 typedef char MY_TYPE;
@@ -25,12 +28,30 @@ typedef double MY_TYPE;
 // Chemin relatif au dossier depuis lequel on lance ./duplex
 #define FILENAME "../../audio_files/F01_a3_s100_v04.bin"
 
+#define BUFFER_FRAMES 1024
+
 #define USE_FILE 1          // 1 = entrée fichier, 0 = micro
 #define DUMP_SECONDS 10     // durée enregistrée (en secondes)
 
 #define DUMP_IN_FILENAME  "files/test_01.bin"
 
 #define DUMP_OUT_FILENAME "files/test_01_out.bin"
+
+#define DUMP_IN_F0        "files/test_01_F0_N1024.bin"
+
+#define DUMP_SPEC_FILENAME "files/test_01_spec.bin"
+
+#define F0_MIN  80.0    // Hz : limite basse de la tessiture (voix grave)
+#define F0_MAX 400.0    // Hz : limite haute de la tessiture (voix aiguë)
+
+#define N_HARM 50                                       // nb d'harmoniques extraites
+#define T_DUMP 0.25                                      // instant de la trame affichée (s)
+
+
+
+char *getmem(int leng, unsigned size);
+int fft(double *x, double *y, const int m);
+
 
 /*
 typedef S24 MY_TYPE;
@@ -64,8 +85,29 @@ typedef struct {
   int     nDump;        // taille des buffers de dump
   double *dumpIn;       // enregistrement de l'entrée
   int     indDumpIn;    // tête d'écriture de dumpIn
-  double *dumpOut;      // Q11 : enregistrement de la sortie
-  int     indDumpOut;   // Q11 : tête d'écriture de dumpOut
+  double *dumpOut;      // enregistrement de la sortie
+  int     indDumpOut;   // tête d'écriture de dumpOut
+
+  // Autocorrélation et f0
+  double *acorr;         // tableau d'autocorrélation
+  int     Ny;            // Nombre de trames d'autocorr
+  int     nDumpF0;       // taille des buffers de f0
+  double *dumpF0;        // enregistrement de dumpf0
+  int     indDumpF0;     // tête d'écriture de dumpf0
+
+  // Analyse harmonique
+  int     nfft;          // taille de la FFT (puissance de 2)
+  double *re, *im;       // parties réelle / imaginaire (entrée puis sortie de fftr)
+  double *mag;           // module normalisé du spectre (nfft/2 + 1 valeurs)
+  double *harmFreq;      // fréquences des harmoniques (Hz)
+  double *harmAmp;       // amplitudes des harmoniques
+
+  // Enregistrement d'une seule trame
+  int     frameCount;    // numéro de la trame courante
+  int     frameToDump;   // numéro de la trame à enregistrer
+  double *dumpSpec;      // spectre de cette trame
+  double *dumpHarmFreq, *dumpHarmAmp;   // harmoniques de cette trame
+  double  dumpF0Frame;   // f0 de cette trame
 } UserData;
 
 void usage( void ) {
@@ -136,7 +178,6 @@ double *loadBinaryFile(const char *filename, unsigned long *length)
 }
 
 int write_buff_dump(double* buff, const int n_buff, double* buff_dump, const int n_buff_dump, int* ind_dump) {
-
   int i = 0;
   for (i = 0; i < n_buff; i++) 
   {
@@ -149,7 +190,6 @@ int write_buff_dump(double* buff, const int n_buff, double* buff_dump, const int
       break;
     }
   }
-
   return i;
 }
 
@@ -165,6 +205,362 @@ int writeBinaryFile( const char *filename, double *data, int n )
   std::cout << nWritten << " échantillons écrits dans " << filename << std::endl;
   return 0;
 }
+
+void autocorr( double *x, int Nx, double *y, int Ny ){
+  for (int n = 0 ; n < Ny ; n++ ){
+    y[n] = 0;
+    // Compute the correlation
+    for (int k = n ; k < Nx ; k++){
+      y[n] = y[n] + x[k] * x[k - n];
+    }
+  }
+}
+
+// Retourne f0 (Hz) en cherchant le max de l'autocorrélation y (Ny lags)
+// pour un lag compris dans [fs/F0_MAX, fs/F0_MIN]. Retourne 0 si non détectée.
+double find_f0( double *y, int Ny, double fs )
+{
+  if ( y[0] < 1e-6 ) return 0.0;              // silence : pas d'énergie
+
+  int nmin = (int)( fs / F0_MAX );
+  int nmax = (int)( fs / F0_MIN );
+  if ( nmax > Ny - 1 ) nmax = Ny - 1;
+  if ( nmin >= nmax ) return 0.0;             // buffer trop court pour la plage
+
+  int T0 = nmin;
+  for ( int n = nmin; n <= nmax; n++ )        // max dans la plage autorisée
+    if ( y[n] > y[T0] )
+      T0 = n;
+
+  return fs / T0;
+}
+
+/* ---- Memory-related functions ----------- */
+
+double *dgetmem(int leng)
+{
+    return ( (double *)getmem(leng, sizeof(double)) );
+}
+
+char *getmem(int leng, unsigned size)
+{
+    char *p = NULL;
+
+    if ((p = (char *)calloc(leng, size)) == NULL){
+        fprintf(stderr, "Memory allocation error !\n");
+        exit(3);
+    }
+    return (p);
+}
+
+// Variables used by FFT functions
+double *_sintbl = 0;
+int maxfftsize = 0;
+
+/* ---- FFT-related functions -------------- */
+
+int get_nextpow2(int n)
+{
+  int k = 1;
+  while (k < n){
+    k *= 2;
+  }
+
+  return k;
+}
+
+
+/* fftr (Naohiro Isshiki Dec.1995) */
+
+int fftr(double *x, double *y, const int m)
+{
+   int i, j;
+   double *xp, *yp, *xq;
+   double *yq;
+   int mv2, n, tblsize;
+   double xt, yt, *sinp, *cosp;
+   double arg;
+
+   mv2 = m / 2;
+
+   /* separate even and odd  */
+   xq = xp = x;
+   yp = y;
+   for (i = mv2; --i >= 0;) {
+      *xp++ = *xq++;
+      *yp++ = *xq++;
+   }
+
+   if (fft(x, y, mv2) == -1)    /* m / 2 point fft */
+      return (-1);
+
+
+   /***********************
+   * SIN table generation *
+   ***********************/
+
+   if ((_sintbl == 0) || (maxfftsize < m)) {
+      tblsize = m - m / 4 + 1;
+      arg = PI / m * 2;
+      if (_sintbl != 0)
+         free(_sintbl);
+      _sintbl = sinp = dgetmem(tblsize);
+      *sinp++ = 0;
+      for (j = 1; j < tblsize; j++)
+         *sinp++ = sin(arg * (double) j);
+      _sintbl[m / 2] = 0;
+      maxfftsize = m;
+   }
+   //printf("Debug: m=%i, maxfftsize=%i\n",m,maxfftsize);
+
+   n = maxfftsize / m;
+   sinp = _sintbl;
+   cosp = _sintbl + maxfftsize / 4;
+
+   xp = x;
+   yp = y;
+   xq = xp + m;
+   yq = yp + m;
+   *(xp + mv2) = *xp - *yp;
+   *xp = *xp + *yp;
+   *(yp + mv2) = *yp = 0;
+
+   for (i = mv2, j = mv2 - 2; --i; j -= 2) {
+      ++xp;
+      ++yp;
+      sinp += n;
+      cosp += n;
+      yt = *yp + *(yp + j);
+      xt = *xp - *(xp + j);
+      *(--xq) = (*xp + *(xp + j) + *cosp * yt - *sinp * xt) * 0.5;
+      *(--yq) = (*(yp + j) - *yp + *sinp * yt + *cosp * xt) * 0.5;
+   }
+
+   xp = x + 1;
+   yp = y + 1;
+   xq = x + m;
+   yq = y + m;
+
+   for (i = mv2; --i;) {
+      *xp++ = *(--xq);
+      *yp++ = -(*(--yq));
+   }
+
+   return (0);
+}
+
+
+/* ifftr (Naohiro Isshiki Dec.1995) */
+
+int ifftr(double *x, double *y, const int l)
+{
+   int i;
+   double *xp, *yp;
+
+   fftr(x, y, l);
+
+   xp = x;
+   yp = y;
+   i = l;
+   while (i--) {
+      *xp++ /= l;
+      *yp++ /= -l;
+   }
+
+   return (0);
+}
+
+
+static int checkm(const int m)
+{
+   int k;
+
+   for (k = 4; k <= m; k <<= 1) {
+      if (k == m)
+         return (0);
+   }
+   fprintf(stderr, "fft : m must be a integer of power of 2! (m=%i)\n",m);
+
+   return (-1);
+}
+
+
+/* fft (Naohiro Isshiki Dec.1995) */
+
+int fft(double *x, double *y, const int m)
+{
+   int j, lmx, li;
+   double *xp, *yp;
+   double *sinp, *cosp;
+   int lf, lix, tblsize;
+   int mv2, mm1;
+   double t1, t2;
+   double arg;
+   int checkm(const int);
+
+   /**************
+   * RADIX-2 FFT *
+   **************/
+
+   if (checkm(m))
+      return (-1);
+
+   /***********************
+   * SIN table generation *
+   ***********************/
+
+   if ((_sintbl == 0) || (maxfftsize < m)) {
+      tblsize = m - m / 4 + 1;
+      arg = PI / m * 2;
+      if (_sintbl != 0)
+         free(_sintbl);
+      _sintbl = sinp = dgetmem(tblsize);
+      *sinp++ = 0;
+      for (j = 1; j < tblsize; j++)
+         *sinp++ = sin(arg * (double) j);
+      _sintbl[m / 2] = 0;
+      maxfftsize = m;
+   }
+
+   lf = maxfftsize / m;
+   lmx = m;
+
+   for (;;) {
+      lix = lmx;
+      lmx /= 2;
+      if (lmx <= 1)
+         break;
+      sinp = _sintbl;
+      cosp = _sintbl + maxfftsize / 4;
+      for (j = 0; j < lmx; j++) {
+         xp = &x[j];
+         yp = &y[j];
+         for (li = lix; li <= m; li += lix) {
+            t1 = *(xp) - *(xp + lmx);
+            t2 = *(yp) - *(yp + lmx);
+            *(xp) += *(xp + lmx);
+            *(yp) += *(yp + lmx);
+            *(xp + lmx) = *cosp * t1 + *sinp * t2;
+            *(yp + lmx) = *cosp * t2 - *sinp * t1;
+            xp += lix;
+            yp += lix;
+         }
+         sinp += lf;
+         cosp += lf;
+      }
+      lf += lf;
+   }
+
+   xp = x;
+   yp = y;
+   for (li = m / 2; li--; xp += 2, yp += 2) {
+      t1 = *(xp) - *(xp + 1);
+      t2 = *(yp) - *(yp + 1);
+      *(xp) += *(xp + 1);
+      *(yp) += *(yp + 1);
+      *(xp + 1) = t1;
+      *(yp + 1) = t2;
+   }
+
+   /***************
+   * bit reversal *
+   ***************/
+   j = 0;
+   xp = x;
+   yp = y;
+   mv2 = m / 2;
+   mm1 = m - 1;
+   for (lmx = 0; lmx < mm1; lmx++) {
+      if ((li = lmx - j) < 0) {
+         t1 = *(xp);
+         t2 = *(yp);
+         *(xp) = *(xp + li);
+         *(yp) = *(yp + li);
+         *(xp + li) = t1;
+         *(yp + li) = t2;
+      }
+      li = mv2;
+      while (li <= j) {
+         j -= li;
+         li /= 2;
+      }
+      j += li;
+      xp = x + j;
+      yp = y + j;
+   }
+
+   return (0);
+}
+
+
+/* ifft (Naohiro Isshiki Dec.1995) */
+
+int ifft(double *x, double *y, const int m)
+{
+   int i;
+
+   if (fft(y, x, m) == -1)
+      return (-1);
+
+   for (i = m; --i >= 0; ++x, ++y) {
+      *x /= m;
+      *y /= m;
+   }
+
+   return (0);
+}
+
+
+/* ---- Hanning window --------------------- */
+
+static double *hanning(double *w, const int leng)
+{
+  int i;
+  double arg;
+  double *p;
+
+  arg = 2*PI / (leng - 1);
+  for (p = w, i = 0; i < leng; i++)
+    *p++ = 0.5 * (1 - cos(i * arg));
+
+  return (w);
+}
+
+// DFT de x (N échantillons) sur nfft points, puis extraction des fréquences et
+// amplitudes des nHarm premières harmoniques de f0. Retourne le nb trouvé.
+int analyse_harmonics( double *x, int N, double f0, double fs, int nfft,
+                       double *re, double *im, double *mag,
+                       double *harmFreq, double *harmAmp, int nHarm )
+{
+  // Signal + zero-padding
+  for ( int i = 0; i < nfft; i++ ) {
+    re[i] = ( i < N ) ? x[i] : 0.0;
+    im[i] = 0.0;
+  }
+  fftr( re, im, nfft );
+
+  // Module normalisé
+  for ( int k = 0; k <= nfft / 2; k++ )
+    mag[k] = sqrt( re[k] * re[k] + im[k] * im[k] ) / nfft;
+
+  for ( int h = 0; h < nHarm; h++ ) { harmFreq[h] = 0.0; harmAmp[h] = 0.0; }
+  if ( f0 <= 0.0 ) return 0;
+
+  int nFound = 0;
+  for ( int h = 1; h <= nHarm; h++ ) {
+    int kh = (int) round( h * f0 * nfft / fs );
+    if ( kh + 2 > nfft / 2 ) break;          
+    int kmax = kh;                              
+    for ( int k = kh - 2; k <= kh + 2; k++ )
+      if ( k > 0 && mag[k] > mag[kmax] ) kmax = k;
+    harmFreq[h - 1] = kmax * fs / nfft;
+    harmAmp[h - 1]  = 2.0 * mag[kmax];              // x2 : amplitude du cosinus
+    nFound++;
+  }
+  return nFound;
+}
+
+
 
 int inout( void *outputBuffer, void *inputBuffer, unsigned int nBufferFrames,
            double streamTime, RtAudioStreamStatus status, void *data )
@@ -195,16 +591,37 @@ int inout( void *outputBuffer, void *inputBuffer, unsigned int nBufferFrames,
     }
   }
 
-  // 2. Traitement
-  for ( unsigned int i = 0; i < nBufferFrames; i++ )
-    ud->out[i] = 0.5*ud->in[i];
+  // 2. Autocorrélation et f0
+  ud->Ny = nBufferFrames;
+  autocorr( ud->in, nBufferFrames, ud->acorr, ud->Ny );
+  double f0 = find_f0( ud->acorr, ud->Ny, ud->fs );
+  write_buff_dump( &f0, 1, ud->dumpF0, ud->nDumpF0, &ud->indDumpF0 );
 
-  // 3. Envoi vers la carte son
+  // 3. Analyse harmonique
+  analyse_harmonics( ud->in, nBufferFrames, f0, ud->fs, ud->nfft,
+                     ud->re, ud->im, ud->mag, ud->harmFreq, ud->harmAmp, N_HARM );
+
+  // Copie du spectre et des harmoniques d'UNE seule trame (affichées dans main)
+  if ( ud->frameCount == ud->frameToDump ) {
+    for ( int k = 0; k <= ud->nfft / 2; k++ ) ud->dumpSpec[k] = ud->mag[k];
+    for ( int h = 0; h < N_HARM; h++ ) {
+      ud->dumpHarmFreq[h] = ud->harmFreq[h];
+      ud->dumpHarmAmp[h]  = ud->harmAmp[h];
+    }
+    ud->dumpF0Frame = f0;
+  }
+  ud->frameCount++;
+
+  // 4. Traitement
+  for ( unsigned int i = 0; i < nBufferFrames; i++ )
+    ud->out[i] = 1*ud->in[i];
+
+  // 5. Envoi vers la carte son
   for ( unsigned int i = 0; i < nBufferFrames; i++ )
     for ( unsigned int c = 0; c < ud->nChannels; c++ )
       outBuf[i * ud->nChannels + c] = ud->out[i];
 
-  // 4. Enresigtrement du dump in et dump out
+  // 6. Enresigtrement du dump in et dump out
   write_buff_dump( ud->in, nBufferFrames, ud->dumpIn, ud->nDump, &ud->indDumpIn );
   write_buff_dump( ud->out, nBufferFrames, ud->dumpOut, ud->nDump, &ud->indDumpOut );
   return 0;
@@ -252,7 +669,7 @@ int main( int argc, char *argv[] )
   adac.showWarnings( true );
 
   // Set the same number of channels for both input and output.
-  unsigned int bufferFrames = 512;
+  unsigned int bufferFrames = BUFFER_FRAMES;
   RtAudio::StreamParameters iParams, oParams;
   iParams.nChannels = channels;
   iParams.firstChannel = iOffset;
@@ -293,6 +710,30 @@ int main( int argc, char *argv[] )
 
   userData.in  = (double *) calloc( bufferFrames, sizeof( double ) );
   userData.out = (double *) calloc( bufferFrames, sizeof( double ) );
+
+  userData.Ny    = bufferFrames;                                       // Ny <= Nx !
+  userData.acorr = (double *) calloc( userData.Ny, sizeof( double ) );
+
+  userData.nDumpF0   = DUMP_SECONDS * fs / bufferFrames + 1;   // nb de buffers en DUMP_SECONDS
+  userData.dumpF0    = (double *) calloc( userData.nDumpF0, sizeof( double ) );
+  userData.indDumpF0 = 0;
+
+  userData.nfft         = get_nextpow2( bufferFrames );
+  userData.re           = (double *) calloc( userData.nfft, sizeof( double ) );
+  userData.im           = (double *) calloc( userData.nfft, sizeof( double ) );
+  userData.mag          = (double *) calloc( userData.nfft / 2 + 1, sizeof( double ) );
+  userData.harmFreq     = (double *) calloc( N_HARM, sizeof( double ) );
+  userData.harmAmp      = (double *) calloc( N_HARM, sizeof( double ) );
+  userData.dumpSpec     = (double *) calloc( userData.nfft / 2 + 1, sizeof( double ) );
+  userData.dumpHarmFreq = (double *) calloc( N_HARM, sizeof( double ) );
+  userData.dumpHarmAmp  = (double *) calloc( N_HARM, sizeof( double ) );
+  userData.frameCount   = 0;
+  userData.frameToDump  = (int)( T_DUMP * fs / bufferFrames );
+  userData.dumpF0Frame  = 0.0;
+
+  // Premier appel à vide : fftr alloue sa table de sinus au 1er appel.
+  fftr( userData.re, userData.im, userData.nfft );
+
   if ( userData.in == NULL || userData.out == NULL ) goto cleanup;
 
   // Test RtAudio functionality for reporting latency.
@@ -310,6 +751,16 @@ int main( int argc, char *argv[] )
 
   writeBinaryFile( DUMP_IN_FILENAME, userData.dumpIn, userData.indDumpIn );
   writeBinaryFile( DUMP_OUT_FILENAME, userData.dumpOut, userData.indDumpOut );
+  writeBinaryFile( DUMP_IN_F0, userData.dumpF0, userData.indDumpF0 );
+  writeBinaryFile( DUMP_SPEC_FILENAME, userData.dumpSpec, userData.nfft / 2 + 1 );
+  std::cout << "\nTrame " << userData.frameToDump << " (t = "
+            << (double) userData.frameToDump * bufferFrames / fs << " s), nfft = "
+            << userData.nfft << ", f0 = " << userData.dumpF0Frame << " Hz" << std::endl;
+  for ( int h = 0; h < N_HARM; h++ ) {
+    if ( userData.dumpHarmAmp[h] == 0.0 ) break;
+    std::cout << "  h" << h + 1 << " : f = " << userData.dumpHarmFreq[h]
+              << " Hz, A = " << userData.dumpHarmAmp[h] << std::endl;
+  }
 
 cleanup:
   if ( adac.isStreamOpen() ) adac.closeStream();
@@ -319,6 +770,10 @@ cleanup:
   free( userData.out );
   free( userData.dumpIn );
   free( userData.dumpOut );
+  free( userData.acorr );    free( userData.dumpF0 );
+  free( userData.re );       free( userData.im );         free( userData.mag );
+  free( userData.harmFreq ); free( userData.harmAmp );
+  free( userData.dumpSpec ); free( userData.dumpHarmFreq ); free( userData.dumpHarmAmp );
 
   return 0;
 }
