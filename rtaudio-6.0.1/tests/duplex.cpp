@@ -28,26 +28,35 @@ typedef double MY_TYPE;
 // Chemin relatif au dossier depuis lequel on lance ./duplex
 #define FILENAME "../../audio_files/F01_a3_s100_v04.bin"
 
-#define BUFFER_FRAMES 1024
+#define BUFFER_FRAMES 256
 
 #define USE_FILE 1          // 1 = entrée fichier, 0 = micro
 #define DUMP_SECONDS 10     // durée enregistrée (en secondes)
 
-#define DUMP_IN_FILENAME  "files/test_01.bin"
+#define DUMP_IN_FILENAME  "files/synth_1.bin"
 
-#define DUMP_OUT_FILENAME "files/test_01_out.bin"
+#define DUMP_OUT_FILENAME "files/buffer_circ_256_2048_out.bin"
 
-#define DUMP_IN_F0        "files/test_01_F0_N1024.bin"
+#define DUMP_IN_F0        "files/buffer_circ_256_2048_f0.bin"
 
-#define DUMP_SPEC_FILENAME "files/test_01_spec.bin"
+#define DUMP_SPEC_FILENAME "files/synth_1_spec.bin"
 
 #define F0_MIN  80.0    // Hz : limite basse de la tessiture (voix grave)
 #define F0_MAX 400.0    // Hz : limite haute de la tessiture (voix aiguë)
 
-#define N_HARM 50                                       // nb d'harmoniques extraites
+#define N_HARM 200                                       // nb d'harmoniques extraites
 #define T_DUMP 0.25                                      // instant de la trame affichée (s)
 
+#define N_SYNTH 100
 
+#define F_REF    440.0   // fréquence de référence
+#define AT_STEP  1       // pas d'arrondi en demi-tons : 1, 3, 4 ou 6
+#define AUTOTUNE 1       // 1 = autotune activé, 0 = désactivé (pour comparer)
+
+#define DUMP_F0_TUNE "files/tune_vibrato_F0_tune_1.bin"
+
+#define USE_CIRC  1      // 1 = buffer circulaire, 0 = analyse sur le buffer audio seul
+#define L_ANALYSE 2048   // taille de la fenêtre d'analyse (si USE_CIRC = 1)
 
 char *getmem(int leng, unsigned size);
 int fft(double *x, double *y, const int m);
@@ -108,6 +117,18 @@ typedef struct {
   double *dumpSpec;      // spectre de cette trame
   double *dumpHarmFreq, *dumpHarmAmp;   // harmoniques de cette trame
   double  dumpF0Frame;   // f0 de cette trame
+
+  // Autotune
+  double *phase;         // phase courante de chaque harmonique (rad), conservée entre deux buffers
+  double *dumpF0Tune;        // enregistrement de dumpf0Tune
+  int     indDumpF0Tune;     // tête d'écriture de dumpf0Tune
+
+  // Buffer circulaire
+  int     L;          // taille de la fenêtre d'analyse
+  double *circ;       // buffer circulaire : les L derniers échantillons reçus
+  int     circPos;    // position d'écriture = position du plus ancien échantillon
+  double *frame;      // fenêtre d'analyse remise dans l'ordre chronologique
+
 } UserData;
 
 void usage( void ) {
@@ -553,13 +574,21 @@ int analyse_harmonics( double *x, int N, double f0, double fs, int nfft,
     int kmax = kh;                              
     for ( int k = kh - 2; k <= kh + 2; k++ )
       if ( k > 0 && mag[k] > mag[kmax] ) kmax = k;
-    harmFreq[h - 1] = kmax * fs / nfft;
+    harmFreq[h - 1] = h * f0;
     harmAmp[h - 1]  = 2.0 * mag[kmax];              // x2 : amplitude du cosinus
     nFound++;
   }
   return nFound;
 }
 
+
+double autotune( double f0, int step )
+{
+  if ( f0 <= 0.0 ) return 0.0;
+  double st   = 12.0 * log2( f0 / F_REF ) + 69.0;      // Hz -> demi-tons
+  double st_r = step * round( st / step );             // arrondi au multiple de 'step'
+  return pow( 2.0, ( st_r - 69.0 ) / 12.0 ) * F_REF;   // demi-tons -> Hz
+}
 
 
 int inout( void *outputBuffer, void *inputBuffer, unsigned int nBufferFrames,
@@ -591,15 +620,29 @@ int inout( void *outputBuffer, void *inputBuffer, unsigned int nBufferFrames,
     }
   }
 
-  // 2. Autocorrélation et f0
-  ud->Ny = nBufferFrames;
-  autocorr( ud->in, nBufferFrames, ud->acorr, ud->Ny );
+  // 2a. Écriture des N nouveaux échantillons dans le buffer circulaire
+  for ( unsigned int i = 0; i < nBufferFrames; i++ ) {
+    ud->circ[ud->circPos] = ud->in[i];               // écrase le plus ancien
+    ud->circPos = ( ud->circPos + 1 ) % ud->L;       // avance, revient à 0 en fin de tableau
+  }
+
+  // 2b. Remise dans l'ordre : le plus ancien est maintenant en circPos
+  for ( int i = 0; i < ud->L; i++ )
+    ud->frame[i] = ud->circ[( ud->circPos + i ) % ud->L];
+
+  // 2c. Autocorrélation et f0 sur la fenêtre de L échantillons
+  autocorr( ud->frame, ud->L, ud->acorr, ud->Ny );
   double f0 = find_f0( ud->acorr, ud->Ny, ud->fs );
   write_buff_dump( &f0, 1, ud->dumpF0, ud->nDumpF0, &ud->indDumpF0 );
 
   // 3. Analyse harmonique
-  analyse_harmonics( ud->in, nBufferFrames, f0, ud->fs, ud->nfft,
+  int nH = analyse_harmonics( ud->in, nBufferFrames, f0, ud->fs, ud->nfft,
                      ud->re, ud->im, ud->mag, ud->harmFreq, ud->harmAmp, N_HARM );
+
+  double f0_tune = AUTOTUNE ? autotune( f0, AT_STEP ) : f0;
+  for ( int h = 0; h < nH; h++ )
+    ud->harmFreq[h] = ( h + 1 ) * f0_tune;       // harmoniques recalées sur la nouvelle f0
+  write_buff_dump( &f0_tune, 1, ud->dumpF0Tune, ud->nDumpF0, &ud->indDumpF0Tune );
 
   // Copie du spectre et des harmoniques d'UNE seule trame (affichées dans main)
   if ( ud->frameCount == ud->frameToDump ) {
@@ -612,9 +655,25 @@ int inout( void *outputBuffer, void *inputBuffer, unsigned int nBufferFrames,
   }
   ud->frameCount++;
 
-  // 4. Traitement
-  for ( unsigned int i = 0; i < nBufferFrames; i++ )
-    ud->out[i] = 1*ud->in[i];
+  // ---- 4. Synthèse additive avec phase ----
+  int H = ( N_SYNTH < nH ) ? N_SYNTH : nH;
+
+  for ( unsigned int n = 0; n < nBufferFrames; n++ ) {    // n : indice de l'échantillon dans le buffer
+    double s = 0.0;                                       // somme des cosinus pour l'échantillon n
+    for ( int h = 0; h < H; h++ )                         // h : indice de l'harmonique (0 = fondamentale)
+      s += ud->harmAmp[h]                                 // amplitude A_h mesurée sur le spectre
+         * cos( 2.0 * PI * ud->harmFreq[h] * n / ud->fs   // phase instantanée 2π f_h n / fs ...
+                + ud->phase[h] );                         // ... décalée de la phase héritée du buffer précédent
+    if ( s >  1.0 ) s =  1.0;                             // écrêtage : la sortie doit rester dans [-1, 1]
+    if ( s < -1.0 ) s = -1.0;
+    ud->out[n] = s;                                       // échantillon n du buffer de sortie
+  }
+
+  // ---- Mise à jour des phases pour le buffer suivant ----
+  for ( int h = 0; h < H; h++ ) {                         // h : même indice d'harmonique que ci-dessus
+    ud->phase[h] += 2.0 * PI * ud->harmFreq[h] * nBufferFrames / ud->fs;  // phase atteinte en n = N
+    ud->phase[h]  = fmod( ud->phase[h], 2.0 * PI );       // ramenée dans [0, 2π[ pour éviter une
+  }                                                       // perte de précision quand elle grandit
 
   // 5. Envoi vers la carte son
   for ( unsigned int i = 0; i < nBufferFrames; i++ )
@@ -711,7 +770,15 @@ int main( int argc, char *argv[] )
   userData.in  = (double *) calloc( bufferFrames, sizeof( double ) );
   userData.out = (double *) calloc( bufferFrames, sizeof( double ) );
 
-  userData.Ny    = bufferFrames;                                       // Ny <= Nx !
+  userData.L = USE_CIRC ? L_ANALYSE : bufferFrames;
+  if ( userData.L < (int) bufferFrames ) userData.L = bufferFrames;   // L >= N obligatoire
+  userData.circ    = (double *) calloc( userData.L, sizeof( double ) );
+  userData.frame   = (double *) calloc( userData.L, sizeof( double ) );
+  userData.circPos = 0;
+
+  // Lags utiles seulement (jusqu'à fs/F0_MIN), sans dépasser L
+  userData.Ny = (int)( fs / F0_MIN ) + 1;
+  if ( userData.Ny > userData.L ) userData.Ny = userData.L;
   userData.acorr = (double *) calloc( userData.Ny, sizeof( double ) );
 
   userData.nDumpF0   = DUMP_SECONDS * fs / bufferFrames + 1;   // nb de buffers en DUMP_SECONDS
@@ -730,6 +797,10 @@ int main( int argc, char *argv[] )
   userData.frameCount   = 0;
   userData.frameToDump  = (int)( T_DUMP * fs / bufferFrames );
   userData.dumpF0Frame  = 0.0;
+  userData.phase = (double *) calloc( N_HARM, sizeof( double ) );   // phases initiales nulles
+
+  userData.dumpF0Tune    = (double *) calloc( userData.nDumpF0, sizeof( double ) );
+  userData.indDumpF0Tune = 0;
 
   // Premier appel à vide : fftr alloue sa table de sinus au 1er appel.
   fftr( userData.re, userData.im, userData.nfft );
@@ -749,10 +820,11 @@ int main( int argc, char *argv[] )
   if ( adac.isStreamRunning() )
     adac.stopStream();
 
-  writeBinaryFile( DUMP_IN_FILENAME, userData.dumpIn, userData.indDumpIn );
+  //writeBinaryFile( DUMP_IN_FILENAME, userData.dumpIn, userData.indDumpIn );
   writeBinaryFile( DUMP_OUT_FILENAME, userData.dumpOut, userData.indDumpOut );
   writeBinaryFile( DUMP_IN_F0, userData.dumpF0, userData.indDumpF0 );
-  writeBinaryFile( DUMP_SPEC_FILENAME, userData.dumpSpec, userData.nfft / 2 + 1 );
+  //writeBinaryFile( DUMP_SPEC_FILENAME, userData.dumpSpec, userData.nfft / 2 + 1 );
+  //writeBinaryFile( DUMP_F0_TUNE, userData.dumpF0Tune, userData.indDumpF0Tune );
   std::cout << "\nTrame " << userData.frameToDump << " (t = "
             << (double) userData.frameToDump * bufferFrames / fs << " s), nfft = "
             << userData.nfft << ", f0 = " << userData.dumpF0Frame << " Hz" << std::endl;
@@ -774,6 +846,8 @@ cleanup:
   free( userData.re );       free( userData.im );         free( userData.mag );
   free( userData.harmFreq ); free( userData.harmAmp );
   free( userData.dumpSpec ); free( userData.dumpHarmFreq ); free( userData.dumpHarmAmp );
+  free( userData.dumpF0Tune );
+  free( userData.circ); free( userData.frame);
 
   return 0;
 }
